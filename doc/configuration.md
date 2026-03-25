@@ -44,7 +44,16 @@ model:
 | `max_seq_length` | int | `4096` | 最大序列长度 |
 | `trust_remote_code` | bool | `true` | 是否信任远程代码 |
 | `quantization` | str\|null | `null` | 量化方式：`"int8"` 或 `null` |
-| `device` | str | `"cpu"` | 推理设备：`"cpu"`, `"cuda"`, `"mps"` |
+| `device` | str | `"cpu"` | 推理设备：`"cpu"`, `"cuda"`, `"cuda:N"`, `"mps"`, `"auto"` |
+
+> **设备说明**：
+> - `"cpu"` — 纯 CPU 推理（默认）
+> - `"cuda"` 或 `"cuda:0"` — 使用第一块 NVIDIA GPU
+> - `"cuda:N"` — 使用第 N 块 GPU（多卡场景）
+> - `"mps"` — Apple Silicon GPU 加速（macOS 12.3+）
+> - `"auto"` — 自动检测并使用最佳可用设备（CUDA > MPS > CPU）
+>
+> GPU 推理建议搭配 `dtype: "float16"` 或 `"bfloat16"` 以节省显存。
 
 ---
 
@@ -84,7 +93,10 @@ pipeline:
 | `layer_end` | int | **必填** | 终止层（不包含）|
 | `is_first` | bool | `false` | 是否为第一阶段（需要 Embedding）|
 | `is_last` | bool | `false` | 是否为最后阶段（需要 Norm + LM Head）|
-| `device` | str | `"cpu"` | 该阶段的设备（覆盖模型级设置）|
+| `device` | str | `""` | 该阶段的设备覆盖，为空则继承 `model.device` |
+
+> **异构部署**：不同阶段可以放在不同设备上，例如 Stage 0 在 `cuda:0`、Stage 1 在 `cuda:1`，
+> 或 Stage 0 在 GPU、Stage 1 在 CPU。输入张量会自动在设备间迁移。
 
 ### 自动分区
 

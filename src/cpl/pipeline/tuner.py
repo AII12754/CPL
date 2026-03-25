@@ -30,14 +30,34 @@ class AutoTuner:
         self._tuner_cfg: "TunerConfig" = config.tuner
         self._layer_latencies: List[float] = []
 
+    # ── Device resolution ────────────────────────────────────────────────
+
+    def _resolve_profiling_device(self) -> torch.device:
+        """Return the device to use for profiling.
+
+        Respects model.device config.  Falls back to CPU.
+        """
+        from cpl.utils.device import resolve_device, best_available_device
+
+        device_str = self._config.model.device
+        if device_str == "auto":
+            return best_available_device()
+        return resolve_device(device_str)
+
     # ── Thread tuning ────────────────────────────────────────────────────
 
     def tune_threads(self, layers: nn.ModuleList, hidden_size: int) -> int:
         """Find the optimal ``torch.num_threads`` by benchmarking.
 
-        Returns the chosen thread count.
+        Returns the chosen thread count.  Only meaningful for CPU inference;
+        returns the current thread count immediately when GPU/MPS is in use.
         """
         if not self._tuner_cfg.auto_threads:
+            return torch.get_num_threads()
+
+        device = self._resolve_profiling_device()
+        if device.type != "cpu":
+            logger.info("Thread tuning skipped (device=%s, not CPU)", device)
             return torch.get_num_threads()
 
         candidates = self._thread_candidates()
@@ -75,20 +95,30 @@ class AutoTuner:
         """Measure per-layer forward latency (in seconds).
 
         Returns a list of average latencies, one per layer.
+        Supports CPU, CUDA, and MPS profiling with proper synchronization.
         """
         n_samples = self._tuner_cfg.benchmark_samples
         latencies = []
-        dummy = torch.randn(1, 1, hidden_size)
+        device = self._resolve_profiling_device()
+        use_sync = device.type in ("cuda", "mps")
+        dummy = torch.randn(1, 1, hidden_size, device=device)
 
         for i, layer in enumerate(layers):
+            layer_on_device = layer.to(device)
             # Warm up
             with torch.inference_mode():
-                _ = layer(dummy, attention_mask=None, position_ids=torch.zeros(1, 1, dtype=torch.long))
+                _ = layer_on_device(dummy, attention_mask=None, position_ids=torch.zeros(1, 1, dtype=torch.long, device=device))
+            if use_sync:
+                from cpl.utils.device import synchronize_device
+                synchronize_device(device)
 
             t0 = time.perf_counter()
             for _ in range(n_samples):
                 with torch.inference_mode():
-                    _ = layer(dummy, attention_mask=None, position_ids=torch.zeros(1, 1, dtype=torch.long))
+                    _ = layer_on_device(dummy, attention_mask=None, position_ids=torch.zeros(1, 1, dtype=torch.long, device=device))
+            if use_sync:
+                from cpl.utils.device import synchronize_device
+                synchronize_device(device)
             avg = (time.perf_counter() - t0) / n_samples
             latencies.append(avg)
 

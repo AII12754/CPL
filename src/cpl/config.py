@@ -21,7 +21,7 @@ class ModelConfig(BaseModel):
     max_seq_length: int = 4096
     trust_remote_code: bool = True
     quantization: Optional[str] = None  # "int8", "int4", or None
-    device: str = "cpu"  # "cpu", "cuda", "mps"
+    device: str = "cpu"  # "cpu", "cuda", "cuda:N", "mps", or "auto"
 
 
 class StageConfig(BaseModel):
@@ -32,7 +32,7 @@ class StageConfig(BaseModel):
     layer_end: int  # exclusive
     is_first: bool = False
     is_last: bool = False
-    device: str = "cpu"  # per-stage device override
+    device: str = ""  # per-stage device override; empty = inherit from model.device
 
 
 class PipelineConfig(BaseModel):
@@ -176,6 +176,18 @@ class CPLConfig(BaseModel):
                     "(or enable P2P discovery)."
                 )
         return self
+
+    # ── Device helpers ───────────────────────────────────────────────────
+
+    def resolve_device_for_stage(self, stage_id: int) -> str:
+        """Return the effective device string for a given stage.
+
+        Priority: ``StageConfig.device`` (if set) > ``ModelConfig.device``.
+        """
+        for s in self.pipeline.stages:
+            if s.stage_id == stage_id and s.device:
+                return s.device
+        return self.model.device
 
     # ── I/O helpers ──────────────────────────────────────────────────────
 

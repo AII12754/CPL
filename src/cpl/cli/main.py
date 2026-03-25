@@ -36,7 +36,8 @@ def cli():
 @click.option("--log-level", default=None, help="Override log level")
 @click.option("--enable-speculative", is_flag=True, default=None, help="Enable speculative decoding")
 @click.option("--quantize", type=click.Choice(["int8"]), default=None, help="Apply weight quantization")
-def master(config: str, log_level: str | None, enable_speculative: bool | None, quantize: str | None):
+@click.option("--device", default=None, help="Override device (cpu, cuda, cuda:N, mps, auto)")
+def master(config: str, log_level: str | None, enable_speculative: bool | None, quantize: str | None, device: str | None):
     """Start the master node (local stage 0 + API server)."""
     from cpl.config import CPLConfig
     from cpl.utils.logging import setup_logging
@@ -50,6 +51,8 @@ def master(config: str, log_level: str | None, enable_speculative: bool | None, 
         cfg.speculative.enabled = enable_speculative
     if quantize:
         cfg.model.quantization = quantize
+    if device:
+        cfg.model.device = device
     setup_logging(cfg.log_level)
 
     logger.info("CPL master starting (model=%s)", cfg.model.model_name_or_path)
@@ -99,7 +102,8 @@ def master(config: str, log_level: str | None, enable_speculative: bool | None, 
 @click.option("--stage-id", required=True, type=int, help="Pipeline stage ID for this worker")
 @click.option("--port", default=None, type=int, help="Override gRPC port")
 @click.option("--log-level", default=None, help="Override log level")
-def worker(config: str, stage_id: int, port: int | None, log_level: str | None):
+@click.option("--device", default=None, help="Override device (cpu, cuda, cuda:N, mps, auto)")
+def worker(config: str, stage_id: int, port: int | None, log_level: str | None, device: str | None):
     """Start a pipeline worker node."""
     from cpl.config import CPLConfig
     from cpl.utils.logging import setup_logging
@@ -111,6 +115,8 @@ def worker(config: str, stage_id: int, port: int | None, log_level: str | None):
         cfg.grpc.port = port
     if log_level:
         cfg.log_level = log_level
+    if device:
+        cfg.model.device = device
     setup_logging(cfg.log_level)
 
     logger.info("CPL worker starting (stage=%d, model=%s)", stage_id, cfg.model.model_name_or_path)
@@ -133,8 +139,9 @@ def worker(config: str, stage_id: int, port: int | None, log_level: str | None):
 @click.option("--interactive", "-i", is_flag=True, help="Interactive REPL mode")
 @click.option("--log-level", default="INFO", help="Log level")
 @click.option("--quantize", type=click.Choice(["int8"]), default=None, help="Apply weight quantization")
+@click.option("--device", default=None, help="Override device (cpu, cuda, cuda:N, mps, auto)")
 def standalone(config: str, prompt: str | None, interactive: bool, log_level: str,
-               quantize: str | None):
+               quantize: str | None, device: str | None):
     """Run all pipeline stages on a single host (no gRPC)."""
     from cpl.config import CPLConfig
     from cpl.utils.logging import setup_logging
@@ -144,6 +151,8 @@ def standalone(config: str, prompt: str | None, interactive: bool, log_level: st
     cfg.log_level = log_level
     if quantize:
         cfg.model.quantization = quantize
+    if device:
+        cfg.model.device = device
     # Force single-stage for standalone
     cfg.pipeline.num_stages = 1
     cfg.pipeline.stages = []

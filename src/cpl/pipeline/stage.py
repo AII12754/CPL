@@ -35,6 +35,7 @@ class PipelineStage(nn.Module):
         hidden_size: int,
         is_first: bool = False,
         is_last: bool = False,
+        device: Optional[torch.device] = None,
     ) -> None:
         super().__init__()
         self.stage_id = stage_id
@@ -46,11 +47,17 @@ class PipelineStage(nn.Module):
         self.hidden_size = hidden_size
         self.is_first = is_first
         self.is_last = is_last
+        self._device = device or torch.device("cpu")
 
         # Per-request KV caches and sequence-length trackers
         self._kv_caches: Dict[str, DynamicCache] = {}
         self._seq_lengths: Dict[str, int] = {}
         self._lock = threading.Lock()
+
+    @property
+    def target_device(self) -> torch.device:
+        """The device this stage's parameters reside on."""
+        return self._device
 
     # ── Public API ───────────────────────────────────────────────────────
 
@@ -85,9 +92,16 @@ class PipelineStage(nn.Module):
         if self.is_first:
             if input_ids is None:
                 raise ValueError("First stage requires input_ids")
+            # Move input_ids to stage device if needed
+            if input_ids.device != self._device:
+                input_ids = input_ids.to(self._device)
             hidden_states = self.embed_tokens(input_ids)
         elif hidden_states is None:
             raise ValueError("Non-first stage requires hidden_states")
+        else:
+            # Move hidden_states to stage device if needed (cross-device pipeline)
+            if hidden_states.device != self._device:
+                hidden_states = hidden_states.to(self._device)
 
         _, seq_len, _ = hidden_states.shape
 

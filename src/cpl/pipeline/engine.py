@@ -75,7 +75,9 @@ class PipelineEngine:
 
         self._started = True
         logger.info(
-            "Pipeline engine started with %d remote worker(s)", len(self.worker_clients)
+            "Pipeline engine started with %d remote worker(s), local stage on %s",
+            len(self.worker_clients),
+            self.local_stage.target_device,
         )
 
     def _init_speculative(self) -> None:
@@ -133,6 +135,9 @@ class PipelineEngine:
         input_ids: torch.Tensor = inputs["input_ids"]  # [1, seq_len]
         prompt_len = input_ids.shape[1]
 
+        # Move input_ids to the local stage's device
+        input_ids = input_ids.to(self.local_stage.target_device)
+
         eos_token_id = self.tokenizer.eos_token_id
 
         # ── PREFIX CACHE ─────────────────────────────────────────────────
@@ -184,7 +189,7 @@ class PipelineEngine:
             ):
                 # Build full context for the draft model
                 all_ids = torch.cat(
-                    [input_ids, torch.tensor([generated_ids], dtype=torch.long)], dim=1
+                    [input_ids, torch.tensor([generated_ids], dtype=torch.long, device=input_ids.device)], dim=1
                 )
                 accepted = self._speculative_engine.speculate_and_verify(
                     request_id, all_ids, gen_config,
@@ -205,7 +210,7 @@ class PipelineEngine:
 
                 # After speculation we need fresh logits for next iteration
                 last_id = generated_ids[-1]
-                new_input = torch.tensor([[last_id]], dtype=torch.long)
+                new_input = torch.tensor([[last_id]], dtype=torch.long, device=self.local_stage.target_device)
                 logits = self._run_pipeline(
                     request_id=request_id,
                     input_ids=new_input,
@@ -216,7 +221,7 @@ class PipelineEngine:
                 continue
 
             # ── STANDARD PATH ────────────────────────────────────────────
-            new_input = torch.tensor([[token_id]], dtype=torch.long)
+            new_input = torch.tensor([[token_id]], dtype=torch.long, device=self.local_stage.target_device)
             logits = self._run_pipeline(
                 request_id=request_id,
                 input_ids=new_input,

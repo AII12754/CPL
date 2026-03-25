@@ -28,6 +28,27 @@ cpl master --config configs/qwen2_5_1_5b.yaml
 
 支持 2+ 台主机。增加 `pipeline.num_stages` 和对应的 `workers` 配置。
 
+### 4. GPU / 异构硬件模式
+
+支持在 GPU 上运行推理，或混合使用 CPU + GPU。
+
+```bash
+# 单机 GPU 推理
+cpl standalone --config configs/qwen2_5_1_5b_standalone.yaml --device cuda -i
+
+# 自动选择最佳设备
+cpl standalone --config configs/qwen2_5_1_5b_standalone.yaml --device auto -i
+
+# 异构多机：Master on GPU, Worker on CPU
+cpl worker --config configs/qwen2_5_1_5b.yaml --stage-id 1 --device cpu
+cpl master --config configs/qwen2_5_1_5b.yaml --device cuda:0
+
+# 多 GPU 分片（使用 GPU 配置文件）
+cpl standalone --config configs/qwen2_5_1_5b_gpu.yaml -i
+```
+
+每个阶段可以分配到不同设备，张量在阶段之间自动迁移。
+
 ---
 
 ## 快速开始
@@ -40,6 +61,7 @@ cpl master --config configs/qwen2_5_1_5b.yaml
 | PyTorch | ≥ 2.1 |
 | Transformers | ≥ 4.37 |
 | 内存 | 每台主机至少 4GB（取决于模型和分片） |
+| GPU（可选） | NVIDIA CUDA 11.8+ 或 Apple MPS（macOS 12.3+） |
 
 ### 安装
 
@@ -76,8 +98,9 @@ make proto
 
 | 文件 | 说明 |
 |------|------|
-| `configs/qwen2_5_1_5b.yaml` | Qwen2.5-1.5B 双机配置 |
-| `configs/qwen2_5_1_5b_standalone.yaml` | Qwen2.5-1.5B 单机配置 |
+| `configs/qwen2_5_1_5b.yaml` | Qwen2.5-1.5B 双机配置（CPU）|
+| `configs/qwen2_5_1_5b_standalone.yaml` | Qwen2.5-1.5B 单机配置（CPU）|
+| `configs/qwen2_5_1_5b_gpu.yaml` | Qwen2.5-1.5B GPU 异构配置 |
 | `configs/qwen3_0_6b.yaml` | Qwen3-0.6B 配置 |
 
 ### 配置示例（双机部署）
@@ -130,7 +153,7 @@ stage_id: 0
 启动 Master 节点（Stage 0 + API Server）。
 
 ```bash
-cpl master --config <yaml> [--log-level DEBUG] [--enable-speculative] [--quantize int8]
+cpl master --config <yaml> [--log-level DEBUG] [--enable-speculative] [--quantize int8] [--device cuda]
 ```
 
 | 参数 | 说明 |
@@ -139,13 +162,14 @@ cpl master --config <yaml> [--log-level DEBUG] [--enable-speculative] [--quantiz
 | `--log-level` | 日志级别覆盖 |
 | `--enable-speculative` | 启用推测解码 |
 | `--quantize int8` | 启用 INT8 权重量化 |
+| `--device` | 设备覆盖：`cpu`, `cuda`, `cuda:N`, `mps`, `auto` |
 
 ### `cpl worker`
 
 启动 Worker 节点。
 
 ```bash
-cpl worker --config <yaml> --stage-id <n> [--port 50051] [--log-level INFO]
+cpl worker --config <yaml> --stage-id <n> [--port 50051] [--log-level INFO] [--device cuda:1]
 ```
 
 | 参数 | 说明 |
@@ -154,13 +178,14 @@ cpl worker --config <yaml> --stage-id <n> [--port 50051] [--log-level INFO]
 | `--stage-id` | 流水线阶段 ID（必须） |
 | `--port` | gRPC 端口覆盖 |
 | `--log-level` | 日志级别覆盖 |
+| `--device` | 设备覆盖：`cpu`, `cuda`, `cuda:N`, `mps`, `auto` |
 
 ### `cpl standalone`
 
 单机模式运行。
 
 ```bash
-cpl standalone --config <yaml> [-i] [-p "prompt"] [--quantize int8]
+cpl standalone --config <yaml> [-i] [-p "prompt"] [--quantize int8] [--device auto]
 ```
 
 | 参数 | 说明 |
@@ -169,6 +194,7 @@ cpl standalone --config <yaml> [-i] [-p "prompt"] [--quantize int8]
 | `--prompt, -p` | 一次性生成的 Prompt |
 | `--interactive, -i` | 交互式 REPL 模式 |
 | `--quantize int8` | 启用 INT8 权重量化 |
+| `--device` | 设备覆盖：`cpu`, `cuda`, `cuda:N`, `mps`, `auto` |
 
 ### `cpl serve`
 

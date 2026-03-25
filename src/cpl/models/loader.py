@@ -19,6 +19,7 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from cpl.models.registry import get_adapter
+from cpl.utils.device import resolve_device, move_module_to_device, log_device_info
 
 if TYPE_CHECKING:
     from cpl.config import CPLConfig, StageConfig
@@ -63,20 +64,32 @@ def load_and_split(config: "CPLConfig") -> "PipelineStage":
     """Load model and return a :class:`PipelineStage` for this node's assigned layers.
 
     Only the parameters belonging to the assigned stage are kept; everything
-    else is deleted to conserve memory.
+    else is deleted to conserve memory.  The stage is then moved to the
+    target device (CPU / CUDA / MPS) as specified in the configuration.
     """
     from cpl.pipeline.stage import PipelineStage
 
     stage_cfg = _find_stage_config(config)
     dtype = _resolve_dtype(config.model.dtype)
 
+    # Resolve target device for this stage
+    device_str = config.resolve_device_for_stage(stage_cfg.stage_id)
+    if device_str == "auto":
+        from cpl.utils.device import best_available_device
+        target_device = best_available_device()
+    else:
+        target_device = resolve_device(device_str)
+
+    log_device_info()
+
     logger.info(
-        "Loading model '%s' (dtype=%s) for stage %d [layers %d–%d) ...",
+        "Loading model '%s' (dtype=%s) for stage %d [layers %d–%d) → device %s ...",
         config.model.model_name_or_path,
         dtype,
         stage_cfg.stage_id,
         stage_cfg.layer_start,
         stage_cfg.layer_end,
+        target_device,
     )
 
     model = AutoModelForCausalLM.from_pretrained(
@@ -130,14 +143,27 @@ def load_and_split(config: "CPLConfig") -> "PipelineStage":
         hidden_size=parts.hidden_size,
         is_first=stage_cfg.is_first,
         is_last=stage_cfg.is_last,
+        device=target_device,
     )
 
-    # Free memory
+    # Free memory from the full model before moving to device
     del model, parts
     gc.collect()
 
+    # Move stage to target device
+    if target_device.type != "cpu":
+        logger.info("Moving stage %d to %s ...", stage_cfg.stage_id, target_device)
+        move_module_to_device(stage, target_device)
+        if target_device.type == "cuda":
+            torch.cuda.empty_cache()
+
     n_params = sum(p.numel() for p in stage.parameters()) / 1e6
-    logger.info("Stage %d ready — %.1f M parameters", stage_cfg.stage_id, n_params)
+    logger.info(
+        "Stage %d ready — %.1f M parameters on %s",
+        stage_cfg.stage_id,
+        n_params,
+        target_device,
+    )
 
     return stage
 
