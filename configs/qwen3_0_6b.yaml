@@ -1,0 +1,51 @@
+# Qwen3-0.6B — 2-host pipeline-parallel configuration
+#
+# Host A (master): stage 0 — embedding + layers 0–13
+# Host B (worker): stage 1 — layers 14–27 + norm + lm_head
+
+model:
+  model_name_or_path: "Qwen/Qwen3-0.6B"
+  dtype: "float32"
+  max_seq_length: 4096
+  trust_remote_code: true
+
+pipeline:
+  num_stages: 2
+  stages:
+    - stage_id: 0
+      layer_start: 0
+      layer_end: 14
+      is_first: true
+      is_last: false
+    - stage_id: 1
+      layer_start: 14
+      layer_end: 28
+      is_first: false
+      is_last: true
+
+grpc:
+  host: "0.0.0.0"
+  port: 50051
+  max_message_size: 268435456
+  timeout_seconds: 300
+
+serving:
+  host: "0.0.0.0"
+  port: 8080
+  max_concurrent_requests: 32
+  request_timeout: 300
+
+generation:
+  max_new_tokens: 512
+  temperature: 0.7
+  top_p: 0.9
+  top_k: 50
+  do_sample: true
+
+workers:
+  - address: "WORKER_HOST:50051"     # ← Replace with actual worker IP/hostname
+    stage_id: 1
+
+role: "master"
+stage_id: 0
+log_level: "INFO"

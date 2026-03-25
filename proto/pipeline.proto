@@ -1,0 +1,82 @@
+// CPL Pipeline Worker gRPC Service Definition
+// Defines the inter-host communication protocol for pipeline-parallel inference.
+
+syntax = "proto3";
+
+package cpl.pipeline;
+
+option java_multiple_files = true;
+
+// ─── Core Service ───────────────────────────────────────────────────────────
+
+service PipelineWorker {
+    // Execute a forward pass through this worker's assigned layers.
+    rpc Forward(ForwardRequest) returns (ForwardResponse);
+
+    // Check worker readiness and resource usage.
+    rpc HealthCheck(HealthCheckRequest) returns (HealthCheckResponse);
+
+    // Evict KV-cache for a finished or timed-out request.
+    rpc ResetCache(ResetCacheRequest) returns (ResetCacheResponse);
+
+    // Gracefully shut down the worker.
+    rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
+}
+
+// ─── Tensor Serialization ───────────────────────────────────────────────────
+
+message TensorData {
+    bytes   data  = 1;   // Raw tensor bytes (contiguous, C-order)
+    repeated int64 shape = 2;
+    string  dtype = 3;   // "float32", "float16", "bfloat16"
+}
+
+// ─── Forward Pass ───────────────────────────────────────────────────────────
+
+message ForwardRequest {
+    string     request_id    = 1;
+    TensorData hidden_states = 2;  // [batch, seq_len, hidden_size]
+    TensorData position_ids  = 3;  // [batch, seq_len]
+    bool       is_prefill    = 4;
+    int32      seq_length    = 5;  // Current input sequence length
+    int32      past_length   = 6;  // Accumulated KV-cache length
+}
+
+message ForwardResponse {
+    string     request_id    = 1;
+    TensorData output        = 2;  // hidden_states or logits
+    bool       success       = 3;
+    string     error_message = 4;
+}
+
+// ─── Health Check ───────────────────────────────────────────────────────────
+
+message HealthCheckRequest {}
+
+message HealthCheckResponse {
+    bool   ready          = 1;
+    string status         = 2;
+    int32  stage_id       = 3;
+    float  memory_used_gb = 4;
+    int32  active_requests = 5;
+}
+
+// ─── Cache Management ───────────────────────────────────────────────────────
+
+message ResetCacheRequest {
+    string request_id = 1;  // Empty string = reset ALL caches
+}
+
+message ResetCacheResponse {
+    bool success = 1;
+}
+
+// ─── Shutdown ───────────────────────────────────────────────────────────────
+
+message ShutdownRequest {
+    string reason = 1;
+}
+
+message ShutdownResponse {
+    bool acknowledged = 1;
+}

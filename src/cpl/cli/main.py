@@ -1,0 +1,240 @@
+"""CPL command-line interface.
+
+Usage examples::
+
+    # Start the master node (stage 0 + API server)
+    cpl master --config configs/qwen2_5_1_5b.yaml
+
+    # Start a worker node (stages 1+)
+    cpl worker --config configs/qwen2_5_1_5b.yaml --stage-id 1
+
+    # Quick single-host test (all stages local, no gRPC)
+    cpl standalone --config configs/qwen3_0_6b.yaml --prompt "Hello"
+"""
+
+from __future__ import annotations
+
+import logging
+import sys
+
+import click
+
+logger = logging.getLogger(__name__)
+
+
+@click.group()
+@click.version_option(package_name="cpl")
+def cli():
+    """CPL — CPU Pipeline-parallel LLM Inference."""
+
+
+# ── Master ───────────────────────────────────────────────────────────────────
+
+
+@cli.command()
+@click.option("--config", "-c", required=True, type=click.Path(exists=True), help="YAML config file")
+@click.option("--log-level", default=None, help="Override log level")
+def master(config: str, log_level: str | None):
+    """Start the master node (local stage 0 + API server)."""
+    from cpl.config import CPLConfig
+    from cpl.utils.logging import setup_logging
+
+    cfg = CPLConfig.from_yaml(config)
+    cfg.role = "master"
+    cfg.stage_id = 0
+    if log_level:
+        cfg.log_level = log_level
+    setup_logging(cfg.log_level)
+
+    logger.info("CPL master starting (model=%s)", cfg.model.model_name_or_path)
+
+    # 1. Load model & build local stage
+    from cpl.models.loader import load_and_split, load_tokenizer
+
+    tokenizer = load_tokenizer(cfg)
+    stage = load_and_split(cfg)
+
+    # 2. Connect to remote workers
+    from cpl.communication.grpc_client import WorkerClient
+
+    worker_clients = []
+    for wi in cfg.workers:
+        client = WorkerClient(wi.address, wi.stage_id, cfg.grpc)
+        worker_clients.append(client)
+
+    # 3. Build pipeline engine
+    from cpl.pipeline.engine import PipelineEngine
+    from cpl.pipeline.scheduler import RequestScheduler
+
+    engine = PipelineEngine(cfg, stage, tokenizer, worker_clients)
+    engine.start()
+
+    scheduler = RequestScheduler(
+        engine,
+        max_concurrent=cfg.serving.max_concurrent_requests,
+        request_timeout=cfg.serving.request_timeout,
+    )
+
+    # 4. Start API server (blocking)
+    from cpl.serving.api_server import run_server
+
+    try:
+        run_server(cfg, scheduler)
+    finally:
+        engine.shutdown()
+        scheduler.shutdown()
+
+
+# ── Worker ───────────────────────────────────────────────────────────────────
+
+
+@cli.command()
+@click.option("--config", "-c", required=True, type=click.Path(exists=True), help="YAML config file")
+@click.option("--stage-id", required=True, type=int, help="Pipeline stage ID for this worker")
+@click.option("--port", default=None, type=int, help="Override gRPC port")
+@click.option("--log-level", default=None, help="Override log level")
+def worker(config: str, stage_id: int, port: int | None, log_level: str | None):
+    """Start a pipeline worker node."""
+    from cpl.config import CPLConfig
+    from cpl.utils.logging import setup_logging
+
+    cfg = CPLConfig.from_yaml(config)
+    cfg.role = "worker"
+    cfg.stage_id = stage_id
+    if port is not None:
+        cfg.grpc.port = port
+    if log_level:
+        cfg.log_level = log_level
+    setup_logging(cfg.log_level)
+
+    logger.info("CPL worker starting (stage=%d, model=%s)", stage_id, cfg.model.model_name_or_path)
+
+    from cpl.models.loader import load_and_split
+
+    stage = load_and_split(cfg)
+
+    from cpl.communication.grpc_server import run_server
+
+    run_server(stage, cfg)
+
+
+# ── Standalone (single-host, all stages local) ──────────────────────────────
+
+
+@cli.command()
+@click.option("--config", "-c", required=True, type=click.Path(exists=True), help="YAML config file")
+@click.option("--prompt", "-p", default=None, help="Prompt for one-shot generation")
+@click.option("--interactive", "-i", is_flag=True, help="Interactive REPL mode")
+@click.option("--log-level", default="INFO", help="Log level")
+def standalone(config: str, prompt: str | None, interactive: bool, log_level: str):
+    """Run all pipeline stages on a single host (no gRPC)."""
+    from cpl.config import CPLConfig
+    from cpl.utils.logging import setup_logging
+
+    cfg = CPLConfig.from_yaml(config)
+    cfg.role = "master"
+    cfg.log_level = log_level
+    # Force single-stage for standalone
+    cfg.pipeline.num_stages = 1
+    cfg.pipeline.stages = []
+    cfg.workers = []
+    cfg.stage_id = 0
+    setup_logging(cfg.log_level)
+
+    logger.info("CPL standalone mode (model=%s)", cfg.model.model_name_or_path)
+
+    from cpl.models.loader import load_and_split, load_tokenizer
+
+    tokenizer = load_tokenizer(cfg)
+    stage = load_and_split(cfg)
+
+    from cpl.pipeline.engine import PipelineEngine
+
+    engine = PipelineEngine(cfg, stage, tokenizer)
+    engine.start()
+
+    if interactive or prompt is None:
+        _interactive_loop(engine)
+    else:
+        output = engine.generate(prompt)
+        click.echo(output)
+
+    engine.shutdown()
+
+
+def _interactive_loop(engine):
+    """Simple REPL for interactive generation."""
+    click.echo("CPL Interactive Mode (type 'exit' to quit)\n")
+    while True:
+        try:
+            prompt = click.prompt(">>> ", prompt_suffix="")
+        except (EOFError, KeyboardInterrupt):
+            click.echo("\nBye!")
+            break
+        prompt = prompt.strip()
+        if prompt.lower() in ("exit", "quit"):
+            break
+        if not prompt:
+            continue
+        click.echo()
+        for token in engine.generate_stream(prompt):
+            click.echo(token, nl=False)
+        click.echo("\n")
+
+
+# ── Serve (master with API, shorthand) ───────────────────────────────────────
+
+
+@cli.command()
+@click.option("--config", "-c", required=True, type=click.Path(exists=True), help="YAML config file")
+@click.option("--host", default=None, help="API server host")
+@click.option("--port", default=None, type=int, help="API server port")
+@click.option("--log-level", default=None, help="Log level")
+def serve(config: str, host: str | None, port: int | None, log_level: str | None):
+    """Start the full serving stack (master + API server)."""
+    from cpl.config import CPLConfig
+    from cpl.utils.logging import setup_logging
+
+    cfg = CPLConfig.from_yaml(config)
+    cfg.role = "master"
+    cfg.stage_id = 0
+    if host:
+        cfg.serving.host = host
+    if port:
+        cfg.serving.port = port
+    if log_level:
+        cfg.log_level = log_level
+    setup_logging(cfg.log_level)
+
+    # Same as master command
+    from cpl.models.loader import load_and_split, load_tokenizer
+    from cpl.communication.grpc_client import WorkerClient
+    from cpl.pipeline.engine import PipelineEngine
+    from cpl.pipeline.scheduler import RequestScheduler
+    from cpl.serving.api_server import run_server
+
+    tokenizer = load_tokenizer(cfg)
+    stage = load_and_split(cfg)
+
+    worker_clients = [
+        WorkerClient(wi.address, wi.stage_id, cfg.grpc) for wi in cfg.workers
+    ]
+
+    engine = PipelineEngine(cfg, stage, tokenizer, worker_clients)
+    engine.start()
+
+    scheduler = RequestScheduler(
+        engine,
+        max_concurrent=cfg.serving.max_concurrent_requests,
+        request_timeout=cfg.serving.request_timeout,
+    )
+
+    try:
+        run_server(cfg, scheduler)
+    finally:
+        engine.shutdown()
+        scheduler.shutdown()
+
+
+if __name__ == "__main__":
+    cli()

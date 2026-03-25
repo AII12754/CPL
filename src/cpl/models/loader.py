@@ -1,0 +1,149 @@
+"""Model downloading, loading, and layer-level splitting.
+
+The :func:`load_and_split` function is the primary entry-point.  It:
+
+1. Downloads / loads weights via HuggingFace ``transformers``.
+2. Uses the registered :mod:`cpl.models.registry` adapter to decompose the
+   model into embedding, layers, norm, and lm_head.
+3. Builds a :class:`cpl.pipeline.stage.PipelineStage` for the requested
+   ``stage_id``, keeping only the required parameters in memory.
+"""
+
+from __future__ import annotations
+
+import gc
+import logging
+from typing import TYPE_CHECKING
+
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+from cpl.models.registry import get_adapter
+
+if TYPE_CHECKING:
+    from cpl.config import CPLConfig, StageConfig
+    from cpl.pipeline.stage import PipelineStage
+
+logger = logging.getLogger(__name__)
+
+# ── Torch dtype mapping ─────────────────────────────────────────────────────
+
+_DTYPE_MAP = {
+    "float32": torch.float32,
+    "fp32": torch.float32,
+    "float16": torch.float16,
+    "fp16": torch.float16,
+    "bfloat16": torch.bfloat16,
+    "bf16": torch.bfloat16,
+}
+
+
+def _resolve_dtype(name: str) -> torch.dtype:
+    key = name.lower().strip()
+    if key not in _DTYPE_MAP:
+        raise ValueError(f"Unsupported dtype '{name}'. Choose from {sorted(_DTYPE_MAP)}")
+    return _DTYPE_MAP[key]
+
+
+# ── Public helpers ───────────────────────────────────────────────────────────
+
+
+def load_tokenizer(config: "CPLConfig") -> AutoTokenizer:
+    """Load and return the tokenizer for the configured model."""
+    tokenizer = AutoTokenizer.from_pretrained(
+        config.model.model_name_or_path,
+        trust_remote_code=config.model.trust_remote_code,
+    )
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    return tokenizer
+
+
+def load_and_split(config: "CPLConfig") -> "PipelineStage":
+    """Load model and return a :class:`PipelineStage` for this node's assigned layers.
+
+    Only the parameters belonging to the assigned stage are kept; everything
+    else is deleted to conserve memory.
+    """
+    from cpl.pipeline.stage import PipelineStage
+
+    stage_cfg = _find_stage_config(config)
+    dtype = _resolve_dtype(config.model.dtype)
+
+    logger.info(
+        "Loading model '%s' (dtype=%s) for stage %d [layers %d–%d) ...",
+        config.model.model_name_or_path,
+        dtype,
+        stage_cfg.stage_id,
+        stage_cfg.layer_start,
+        stage_cfg.layer_end,
+    )
+
+    model = AutoModelForCausalLM.from_pretrained(
+        config.model.model_name_or_path,
+        torch_dtype=dtype,
+        device_map="cpu",
+        trust_remote_code=config.model.trust_remote_code,
+    )
+    model.eval()
+
+    # Detect model type and decompose
+    model_type = getattr(model.config, "model_type", "").lower()
+    adapter_fn = get_adapter(model_type)
+    parts = adapter_fn(model)
+
+    logger.info(
+        "Model loaded: %d layers, hidden_size=%d, vocab_size=%d",
+        parts.num_layers,
+        parts.hidden_size,
+        parts.vocab_size,
+    )
+
+    # Auto-partition if not configured
+    if not config.pipeline.stages:
+        config.pipeline.auto_partition(parts.num_layers)
+        stage_cfg = _find_stage_config(config)
+
+    # Extract only the layers for this stage
+    stage_layers = torch.nn.ModuleList(
+        parts.layers[stage_cfg.layer_start : stage_cfg.layer_end]
+    )
+    embed = parts.embed_tokens if stage_cfg.is_first else None
+    norm = parts.norm if stage_cfg.is_last else None
+    lm_head = parts.lm_head if stage_cfg.is_last else None
+    rotary_emb = parts.rotary_emb  # each stage may need this
+
+    # Build the pipeline stage
+    stage = PipelineStage(
+        stage_id=stage_cfg.stage_id,
+        layers=stage_layers,
+        embed_tokens=embed,
+        norm=norm,
+        lm_head=lm_head,
+        rotary_emb=rotary_emb,
+        hidden_size=parts.hidden_size,
+        is_first=stage_cfg.is_first,
+        is_last=stage_cfg.is_last,
+    )
+
+    # Free memory
+    del model, parts
+    gc.collect()
+
+    n_params = sum(p.numel() for p in stage.parameters()) / 1e6
+    logger.info("Stage %d ready — %.1f M parameters", stage_cfg.stage_id, n_params)
+
+    return stage
+
+
+# ── Internals ────────────────────────────────────────────────────────────────
+
+
+def _find_stage_config(config: "CPLConfig") -> "StageConfig":
+    for s in config.pipeline.stages:
+        if s.stage_id == config.stage_id:
+            return s
+    raise ValueError(
+        f"Stage {config.stage_id} not found in pipeline config. "
+        f"Available: {[s.stage_id for s in config.pipeline.stages]}"
+    )

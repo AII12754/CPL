@@ -1,0 +1,28 @@
+__pycache__/
+*.pyc
+*.egg-info/
+dist/
+build/
+.eggs/
+*.egg
+
+# Generated protobuf stubs
+src/cpl/communication/_generated/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# Env
+.env
+.venv/
+venv/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Model cache
+*.bin
+*.safetensors
