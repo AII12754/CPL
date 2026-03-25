@@ -87,6 +87,12 @@ def load_and_split(config: "CPLConfig") -> "PipelineStage":
     )
     model.eval()
 
+    # Apply INT8 quantization if configured
+    if config.model.quantization == "int8":
+        from cpl.models.quantization import quantize_model
+
+        model = quantize_model(model, method="int8")
+
     # Detect model type and decompose
     model_type = getattr(model.config, "model_type", "").lower()
     adapter_fn = get_adapter(model_type)

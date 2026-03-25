@@ -34,7 +34,9 @@ def cli():
 @cli.command()
 @click.option("--config", "-c", required=True, type=click.Path(exists=True), help="YAML config file")
 @click.option("--log-level", default=None, help="Override log level")
-def master(config: str, log_level: str | None):
+@click.option("--enable-speculative", is_flag=True, default=None, help="Enable speculative decoding")
+@click.option("--quantize", type=click.Choice(["int8"]), default=None, help="Apply weight quantization")
+def master(config: str, log_level: str | None, enable_speculative: bool | None, quantize: str | None):
     """Start the master node (local stage 0 + API server)."""
     from cpl.config import CPLConfig
     from cpl.utils.logging import setup_logging
@@ -44,6 +46,10 @@ def master(config: str, log_level: str | None):
     cfg.stage_id = 0
     if log_level:
         cfg.log_level = log_level
+    if enable_speculative is not None:
+        cfg.speculative.enabled = enable_speculative
+    if quantize:
+        cfg.model.quantization = quantize
     setup_logging(cfg.log_level)
 
     logger.info("CPL master starting (model=%s)", cfg.model.model_name_or_path)
@@ -126,7 +132,9 @@ def worker(config: str, stage_id: int, port: int | None, log_level: str | None):
 @click.option("--prompt", "-p", default=None, help="Prompt for one-shot generation")
 @click.option("--interactive", "-i", is_flag=True, help="Interactive REPL mode")
 @click.option("--log-level", default="INFO", help="Log level")
-def standalone(config: str, prompt: str | None, interactive: bool, log_level: str):
+@click.option("--quantize", type=click.Choice(["int8"]), default=None, help="Apply weight quantization")
+def standalone(config: str, prompt: str | None, interactive: bool, log_level: str,
+               quantize: str | None):
     """Run all pipeline stages on a single host (no gRPC)."""
     from cpl.config import CPLConfig
     from cpl.utils.logging import setup_logging
@@ -134,6 +142,8 @@ def standalone(config: str, prompt: str | None, interactive: bool, log_level: st
     cfg = CPLConfig.from_yaml(config)
     cfg.role = "master"
     cfg.log_level = log_level
+    if quantize:
+        cfg.model.quantization = quantize
     # Force single-stage for standalone
     cfg.pipeline.num_stages = 1
     cfg.pipeline.stages = []
@@ -190,7 +200,10 @@ def _interactive_loop(engine):
 @click.option("--host", default=None, help="API server host")
 @click.option("--port", default=None, type=int, help="API server port")
 @click.option("--log-level", default=None, help="Log level")
-def serve(config: str, host: str | None, port: int | None, log_level: str | None):
+@click.option("--enable-speculative", is_flag=True, default=None, help="Enable speculative decoding")
+@click.option("--quantize", type=click.Choice(["int8"]), default=None, help="Apply weight quantization")
+def serve(config: str, host: str | None, port: int | None, log_level: str | None,
+          enable_speculative: bool | None, quantize: str | None):
     """Start the full serving stack (master + API server)."""
     from cpl.config import CPLConfig
     from cpl.utils.logging import setup_logging
@@ -204,6 +217,10 @@ def serve(config: str, host: str | None, port: int | None, log_level: str | None
         cfg.serving.port = port
     if log_level:
         cfg.log_level = log_level
+    if enable_speculative is not None:
+        cfg.speculative.enabled = enable_speculative
+    if quantize:
+        cfg.model.quantization = quantize
     setup_logging(cfg.log_level)
 
     # Same as master command
@@ -238,3 +255,52 @@ def serve(config: str, host: str | None, port: int | None, log_level: str | None
 
 if __name__ == "__main__":
     cli()
+
+
+# ── Tune ─────────────────────────────────────────────────────────────────────
+
+
+@cli.command()
+@click.option("--config", "-c", required=True, type=click.Path(exists=True), help="YAML config file")
+@click.option("--num-stages", default=2, type=int, help="Number of pipeline stages")
+@click.option("--save-config", default=None, type=click.Path(), help="Save tuned config to YAML")
+def tune(config: str, num_stages: int, save_config: str | None):
+    """Auto-tune thread count and pipeline partition."""
+    from cpl.config import CPLConfig
+    from cpl.utils.logging import setup_logging
+
+    cfg = CPLConfig.from_yaml(config)
+    setup_logging(cfg.log_level)
+
+    logger.info("Auto-tuner starting (model=%s)", cfg.model.model_name_or_path)
+
+    from transformers import AutoModelForCausalLM
+    import torch
+
+    dtype_map = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.bfloat16}
+    dtype = dtype_map.get(cfg.model.dtype.lower(), torch.float32)
+
+    model = AutoModelForCausalLM.from_pretrained(
+        cfg.model.model_name_or_path, torch_dtype=dtype, device_map="cpu",
+        trust_remote_code=cfg.model.trust_remote_code,
+    )
+    model.eval()
+
+    from cpl.models.registry import get_adapter
+    model_type = getattr(model.config, "model_type", "").lower()
+    parts = get_adapter(model_type)(model)
+
+    from cpl.pipeline.tuner import AutoTuner
+    tuner = AutoTuner(cfg)
+    tuner.tune_threads(parts.layers, parts.hidden_size)
+    latencies = tuner.profile_layers(parts.layers, parts.hidden_size)
+    partitions = tuner.suggest_partition(num_stages, latencies)
+    tuner.apply_partition(partitions)
+
+    click.echo(f"\nSuggested partition for {num_stages} stages:")
+    for i, (s, e) in enumerate(partitions):
+        click.echo(f"  Stage {i}: layers [{s}, {e})")
+
+    if save_config:
+        cfg.to_yaml(save_config)
+        click.echo(f"\nTuned config saved to {save_config}")

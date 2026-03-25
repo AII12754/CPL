@@ -29,6 +29,25 @@ generation:
 
 workers: []
 
+# ── Advanced Features ─────────────────────────────────────────────
+speculative:
+  enabled: false
+  draft_model: "Qwen/Qwen3-0.6B"
+  num_speculative_tokens: 5
+
+kv_cache:
+  quantize: false
+  max_cache_tokens: 0
+  eviction_policy: "lru"
+
+prefix_cache:
+  enabled: true
+  max_entries: 128
+  min_prefix_length: 16
+
+tuner:
+  enabled: false
+
 role: "master"
 stage_id: 0
 log_level: "INFO"

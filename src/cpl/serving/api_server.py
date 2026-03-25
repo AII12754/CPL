@@ -1,10 +1,10 @@
 """FastAPI REST server for the CPL inference framework.
 
 Exposes OpenAI-compatible ``/v1/chat/completions`` and ``/v1/completions``
-endpoints as well as health and metrics routes.
+endpoints as well as health, metrics, and thinking-chain routes.
 
 ``create_app()`` returns a FastAPI application; ``run_server()`` starts it
-with Uvicorn.
+with Uvicorn and optionally launches the monitoring dashboard.
 """
 
 from __future__ import annotations
@@ -16,13 +16,16 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from cpl.config import CPLConfig, GenerationConfig
+from cpl.models.chat_template import ChatTemplateRenderer
 from cpl.pipeline.scheduler import RequestScheduler
+from cpl.pipeline.thinking import strip_thinking
+from cpl.utils.metrics import metrics as global_metrics
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +77,17 @@ def create_app(config: CPLConfig, scheduler: RequestScheduler) -> FastAPI:
         allow_headers=["*"],
     )
 
+    # Initialise adaptive chat template renderer
+    _chat_renderer: Optional[ChatTemplateRenderer] = None
+
+    def _get_renderer() -> ChatTemplateRenderer:
+        nonlocal _chat_renderer
+        if _chat_renderer is None:
+            tokenizer = getattr(scheduler._engine, "tokenizer", None)
+            model_type = config.model.model_name_or_path
+            _chat_renderer = ChatTemplateRenderer(tokenizer, model_type=model_type)
+        return _chat_renderer
+
     # ── Health ───────────────────────────────────────────────────────────
 
     @app.get("/health", response_model=HealthResponse)
@@ -84,11 +98,19 @@ def create_app(config: CPLConfig, scheduler: RequestScheduler) -> FastAPI:
             active_requests=scheduler.active_count,
         )
 
+    # ── Metrics ──────────────────────────────────────────────────────────
+
+    @app.get("/metrics")
+    async def metrics_endpoint():
+        return global_metrics.snapshot()
+
     # ── Chat Completions (OpenAI-compatible) ─────────────────────────────
 
     @app.post("/v1/chat/completions")
     async def chat_completions(req: ChatCompletionRequest):
-        prompt = _render_chat(req.messages)
+        renderer = _get_renderer()
+        messages = [{"role": m.role, "content": m.content} for m in req.messages]
+        prompt = renderer.render(messages)
         gen_cfg = _merge_gen_config(config.generation, req)
         request_id = uuid.uuid4().hex
 
@@ -106,7 +128,9 @@ def create_app(config: CPLConfig, scheduler: RequestScheduler) -> FastAPI:
             logger.error("Generation error: %s", exc, exc_info=True)
             raise HTTPException(status_code=500, detail=str(exc))
 
-        return _chat_response(text, config.model.model_name_or_path, request_id)
+        # Strip thinking blocks for non-streaming response
+        answer = strip_thinking(text)
+        return _chat_response(answer, config.model.model_name_or_path, request_id)
 
     # ── Text Completions ─────────────────────────────────────────────────
 
@@ -137,18 +161,6 @@ def create_app(config: CPLConfig, scheduler: RequestScheduler) -> FastAPI:
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
-
-
-def _render_chat(messages: List[ChatMessage]) -> str:
-    """Convert chat messages into a single prompt string.
-
-    Uses a simple ChatML-style format.  Override for model-specific templates.
-    """
-    parts: list[str] = []
-    for msg in messages:
-        parts.append(f"<|im_start|>{msg.role}\n{msg.content}<|im_end|>")
-    parts.append("<|im_start|>assistant\n")
-    return "\n".join(parts)
 
 
 def _merge_gen_config(defaults: GenerationConfig, req) -> GenerationConfig:
@@ -232,8 +244,19 @@ async def _stream_sse_completion(scheduler, prompt, gen_cfg, request_id, model):
 
 
 def run_server(config: CPLConfig, scheduler: RequestScheduler) -> None:
-    """Start the API server (blocking)."""
+    """Start the API server (blocking) and optionally the monitoring dashboard."""
     import uvicorn
+
+    # Start monitoring dashboard in a background thread
+    try:
+        from cpl.serving.dashboard import run_dashboard
+
+        run_dashboard(
+            config,
+            get_metrics=global_metrics.snapshot,
+        )
+    except Exception:
+        logger.warning("Failed to start monitoring dashboard", exc_info=True)
 
     app = create_app(config, scheduler)
     logger.info(

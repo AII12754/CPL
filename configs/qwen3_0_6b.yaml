@@ -46,6 +46,33 @@ workers:
   - address: "WORKER_HOST:50051"     # ← Replace with actual worker IP/hostname
     stage_id: 1
 
+# ── Advanced Features ─────────────────────────────────────────────
+speculative:
+  enabled: false
+  draft_model: ""                    # Qwen3-0.6B is already small; use an even smaller model or disable
+  num_speculative_tokens: 5
+  draft_device: "cpu"
+
+kv_cache:
+  quantize: false
+  max_cache_tokens: 0
+  eviction_policy: "lru"
+
+prefix_cache:
+  enabled: true
+  max_entries: 128
+  min_prefix_length: 16
+
+tuner:
+  enabled: false
+  benchmark_samples: 3
+  auto_threads: true
+  auto_partition: true
+
+p2p:
+  enabled: false
+  discovery_port: 50060
+
 role: "master"
 stage_id: 0
 log_level: "INFO"

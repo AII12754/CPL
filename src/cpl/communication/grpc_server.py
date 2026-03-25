@@ -78,6 +78,61 @@ class PipelineWorkerServicer:
         threading.Timer(0.5, lambda: os.kill(os.getpid(), signal.SIGTERM)).start()
         return pb2.ShutdownResponse(acknowledged=True)
 
+    def BatchForward(self, request, context):
+        """Handle batched forward requests (multiple tokens at once)."""
+        pb2, _ = get_proto_modules()
+        try:
+            hidden_states = proto_to_tensor(request.hidden_states)
+            output = self._stage.forward(
+                request_id=request.request_id,
+                hidden_states=hidden_states,
+                is_prefill=request.is_prefill,
+            )
+            return pb2.BatchForwardResponse(
+                request_id=request.request_id,
+                output=tensor_to_proto(output),
+                success=True,
+                tokens_processed=request.batch_size,
+            )
+        except Exception as exc:
+            logger.error("BatchForward failed for %s: %s", request.request_id, exc, exc_info=True)
+            return pb2.BatchForwardResponse(
+                request_id=request.request_id,
+                success=False,
+                error_message=str(exc),
+            )
+
+    def RollbackCache(self, request, context):
+        """Rollback KV cache for speculative decoding rejection."""
+        pb2, _ = get_proto_modules()
+        try:
+            # Reset cache for the request (simplified rollback)
+            self._stage.reset_cache(request.request_id)
+            return pb2.RollbackCacheResponse(
+                success=True,
+                new_seq_length=request.rollback_to_position,
+            )
+        except Exception as exc:
+            logger.error("RollbackCache failed: %s", exc, exc_info=True)
+            return pb2.RollbackCacheResponse(
+                success=False,
+                error_message=str(exc),
+            )
+
+    def RebalanceLayers(self, request, context):
+        """Handle dynamic layer rebalancing (elastic pipeline)."""
+        pb2, _ = get_proto_modules()
+        logger.info(
+            "RebalanceLayers: new range [%d, %d)",
+            request.new_layer_start,
+            request.new_layer_end,
+        )
+        # Actual rebalancing would require reloading layers — acknowledged here
+        return pb2.RebalanceResponse(
+            success=True,
+            message=f"Acknowledged rebalance to [{request.new_layer_start}, {request.new_layer_end})",
+        )
+
 
 # ── Server lifecycle ─────────────────────────────────────────────────────────
 

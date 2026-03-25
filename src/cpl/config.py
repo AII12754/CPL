@@ -7,7 +7,7 @@ or constructed programmatically.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 import yaml
 from pydantic import BaseModel, Field, model_validator
@@ -20,6 +20,8 @@ class ModelConfig(BaseModel):
     dtype: str = "float32"
     max_seq_length: int = 4096
     trust_remote_code: bool = True
+    quantization: Optional[str] = None  # "int8", "int4", or None
+    device: str = "cpu"  # "cpu", "cuda", "mps"
 
 
 class StageConfig(BaseModel):
@@ -30,6 +32,7 @@ class StageConfig(BaseModel):
     layer_end: int  # exclusive
     is_first: bool = False
     is_last: bool = False
+    device: str = "cpu"  # per-stage device override
 
 
 class PipelineConfig(BaseModel):
@@ -88,6 +91,7 @@ class ServingConfig(BaseModel):
     port: int = 8080
     max_concurrent_requests: int = 64
     request_timeout: float = 300.0
+    monitor_port: int = 8081  # web dashboard port
 
 
 class GenerationConfig(BaseModel):
@@ -101,6 +105,50 @@ class GenerationConfig(BaseModel):
     do_sample: bool = True
 
 
+class SpeculativeConfig(BaseModel):
+    """Speculative decoding configuration."""
+
+    enabled: bool = False
+    draft_model: str = ""  # e.g. "Qwen/Qwen3-0.6B"
+    draft_dtype: str = "float32"
+    num_speculative_tokens: int = 5  # K candidates per step
+    draft_device: str = "cpu"
+
+
+class KVCacheConfig(BaseModel):
+    """KV cache compression configuration."""
+
+    quantize: bool = False  # quantize KV cache to int8
+    max_cache_tokens: int = 0  # sliding window size, 0 = unlimited
+    eviction_policy: str = "lru"  # "lru" or "heavy_hitter"
+
+
+class PrefixCacheConfig(BaseModel):
+    """Prefix cache sharing configuration."""
+
+    enabled: bool = True
+    max_entries: int = 128
+    min_prefix_length: int = 16  # minimum shared prefix token count
+
+
+class P2PConfig(BaseModel):
+    """Peer-to-peer discovery configuration."""
+
+    enabled: bool = False
+    discovery_port: int = 50060
+    announce_interval: int = 10  # seconds
+    bootstrap_peers: List[str] = Field(default_factory=list)
+
+
+class TunerConfig(BaseModel):
+    """Auto performance tuner configuration."""
+
+    enabled: bool = False
+    benchmark_samples: int = 3
+    auto_threads: bool = True
+    auto_partition: bool = True
+
+
 class CPLConfig(BaseModel):
     """Top-level configuration for the CPL framework."""
 
@@ -109,6 +157,11 @@ class CPLConfig(BaseModel):
     grpc: GRPCConfig = Field(default_factory=GRPCConfig)
     serving: ServingConfig = Field(default_factory=ServingConfig)
     generation: GenerationConfig = Field(default_factory=GenerationConfig)
+    speculative: SpeculativeConfig = Field(default_factory=SpeculativeConfig)
+    kv_cache: KVCacheConfig = Field(default_factory=KVCacheConfig)
+    prefix_cache: PrefixCacheConfig = Field(default_factory=PrefixCacheConfig)
+    p2p: P2PConfig = Field(default_factory=P2PConfig)
+    tuner: TunerConfig = Field(default_factory=TunerConfig)
     workers: List[WorkerInfo] = Field(default_factory=list)
     role: str = "master"  # "master" | "worker"
     stage_id: int = 0
@@ -117,9 +170,11 @@ class CPLConfig(BaseModel):
     @model_validator(mode="after")
     def _validate_workers(self) -> "CPLConfig":
         if self.role == "master" and self.pipeline.num_stages > 1 and not self.workers:
-            raise ValueError(
-                "Master node must specify at least one worker when num_stages > 1."
-            )
+            if not self.p2p.enabled:
+                raise ValueError(
+                    "Master node must specify workers when num_stages > 1 "
+                    "(or enable P2P discovery)."
+                )
         return self
 
     # ── I/O helpers ──────────────────────────────────────────────────────

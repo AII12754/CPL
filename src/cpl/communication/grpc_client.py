@@ -152,3 +152,76 @@ class WorkerClient:
         except grpc.RpcError:
             pass
         self.close()
+
+    # ── Extended RPCs ────────────────────────────────────────────────────
+
+    def batch_forward(
+        self,
+        request_id: str,
+        hidden_states: torch.Tensor,
+        is_prefill: bool,
+        batch_size: int = 1,
+    ) -> torch.Tensor:
+        """Send a batched forward request to the worker."""
+        self.connect()
+        pb2, _ = get_proto_modules()
+        request = pb2.BatchForwardRequest(
+            request_id=request_id,
+            hidden_states=tensor_to_proto(hidden_states),
+            is_prefill=is_prefill,
+            batch_size=batch_size,
+        )
+        response = self._stub.BatchForward(
+            request, timeout=self._grpc_config.timeout_seconds,
+        )
+        if not response.success:
+            raise RuntimeError(
+                f"Worker stage {self.stage_id} batch_forward failed: {response.error_message}"
+            )
+        return proto_to_tensor(response.output)
+
+    def rollback_cache(
+        self,
+        request_id: str,
+        rollback_to_position: int,
+    ) -> None:
+        """Rollback KV cache on the worker (for speculative decoding)."""
+        self.connect()
+        pb2, _ = get_proto_modules()
+        response = self._stub.RollbackCache(
+            pb2.RollbackCacheRequest(
+                request_id=request_id,
+                rollback_to_position=rollback_to_position,
+            ),
+            timeout=10,
+        )
+        if not response.success:
+            logger.warning(
+                "RollbackCache failed on stage %d: %s",
+                self.stage_id,
+                response.error_message,
+            )
+
+    def rebalance_layers(
+        self,
+        new_layer_start: int,
+        new_layer_end: int,
+    ) -> None:
+        """Request the worker to rebalance its layer range."""
+        self.connect()
+        pb2, _ = get_proto_modules()
+        response = self._stub.RebalanceLayers(
+            pb2.RebalanceRequest(
+                new_layer_start=new_layer_start,
+                new_layer_end=new_layer_end,
+            ),
+            timeout=30,
+        )
+        if not response.success:
+            raise RuntimeError(
+                f"Rebalance failed on stage {self.stage_id}: {response.message}"
+            )
+        logger.info(
+            "Worker stage %d rebalanced to [%d, %d)",
+            self.stage_id, new_layer_start, new_layer_end,
+        )

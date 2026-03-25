@@ -50,6 +50,42 @@ workers:
   - address: "WORKER_HOST:50051"     # ← Replace with actual worker IP/hostname
     stage_id: 1
 
+# ── Advanced Features ─────────────────────────────────────────────
+# Speculative decoding (toggle with enabled: true/false)
+speculative:
+  enabled: false
+  draft_model: "Qwen/Qwen3-0.6B"
+  num_speculative_tokens: 5
+  draft_device: "cpu"
+
+# KV cache compression
+kv_cache:
+  quantize: false
+  max_cache_tokens: 0           # 0 = unlimited
+  eviction_policy: "lru"        # "lru" or "heavy_hitter"
+
+# Prefix cache sharing
+prefix_cache:
+  enabled: true
+  max_entries: 128
+  min_prefix_length: 16
+
+# Auto performance tuner
+tuner:
+  enabled: false
+  benchmark_samples: 3
+  auto_threads: true
+  auto_partition: true
+
+# P2P peer discovery
+p2p:
+  enabled: false
+  discovery_port: 50060
+
+role: "master"
+stage_id: 0
+    stage_id: 1
+
 role: "master"
 stage_id: 0
 log_level: "INFO"

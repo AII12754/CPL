@@ -13,14 +13,30 @@ service PipelineWorker {
     // Execute a forward pass through this worker's assigned layers.
     rpc Forward(ForwardRequest) returns (ForwardResponse);
 
+    // Batch forward: process multiple tokens in one call (speculative decoding).
+    rpc BatchForward(BatchForwardRequest) returns (BatchForwardResponse);
+
     // Check worker readiness and resource usage.
     rpc HealthCheck(HealthCheckRequest) returns (HealthCheckResponse);
 
     // Evict KV-cache for a finished or timed-out request.
     rpc ResetCache(ResetCacheRequest) returns (ResetCacheResponse);
 
+    // Rollback KV-cache to a checkpoint (for speculative rejection).
+    rpc RollbackCache(RollbackCacheRequest) returns (RollbackCacheResponse);
+
+    // Hot-reload layer assignments (elastic pipeline).
+    rpc RebalanceLayers(RebalanceRequest) returns (RebalanceResponse);
+
     // Gracefully shut down the worker.
     rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
+}
+
+// ─── P2P Discovery Service ──────────────────────────────────────────────────
+
+service PeerDiscovery {
+    rpc Announce(PeerAnnounce) returns (PeerAnnounceResponse);
+    rpc Discover(DiscoverRequest) returns (DiscoverResponse);
 }
 
 // ─── Tensor Serialization ───────────────────────────────────────────────────
@@ -49,16 +65,35 @@ message ForwardResponse {
     string     error_message = 4;
 }
 
+// ─── Batch Forward (Speculative Decoding) ───────────────────────────────────
+
+message BatchForwardRequest {
+    string     request_id    = 1;
+    TensorData hidden_states = 2;  // [batch, K, hidden_size]  K candidate tokens
+    bool       is_prefill    = 4;
+    int32      num_tokens    = 5;  // number of candidate tokens
+}
+
+message BatchForwardResponse {
+    string     request_id    = 1;
+    TensorData output        = 2;  // [batch, K, vocab_size] or hidden_states
+    bool       success       = 3;
+    string     error_message = 4;
+}
+
 // ─── Health Check ───────────────────────────────────────────────────────────
 
 message HealthCheckRequest {}
 
 message HealthCheckResponse {
-    bool   ready          = 1;
-    string status         = 2;
-    int32  stage_id       = 3;
-    float  memory_used_gb = 4;
+    bool   ready           = 1;
+    string status          = 2;
+    int32  stage_id        = 3;
+    float  memory_used_gb  = 4;
     int32  active_requests = 5;
+    string device          = 6;
+    int32  layer_start     = 7;
+    int32  layer_end       = 8;
 }
 
 // ─── Cache Management ───────────────────────────────────────────────────────
@@ -69,6 +104,55 @@ message ResetCacheRequest {
 
 message ResetCacheResponse {
     bool success = 1;
+}
+
+message RollbackCacheRequest {
+    string request_id  = 1;
+    int32  keep_length  = 2;  // Roll back KV cache to this seq length
+}
+
+message RollbackCacheResponse {
+    bool success = 1;
+}
+
+// ─── Elastic Pipeline — Layer Rebalance ─────────────────────────────────────
+
+message RebalanceRequest {
+    int32  new_layer_start = 1;
+    int32  new_layer_end   = 2;
+    bool   is_first        = 3;
+    bool   is_last         = 4;
+}
+
+message RebalanceResponse {
+    bool   success       = 1;
+    string error_message = 2;
+}
+
+// ─── P2P Discovery ──────────────────────────────────────────────────────────
+
+message PeerAnnounce {
+    string node_id       = 1;
+    string address       = 2;  // grpc host:port
+    int32  stage_id      = 3;
+    int32  layer_start   = 4;
+    int32  layer_end     = 5;
+    float  memory_avail  = 6;
+    float  compute_score = 7;  // benchmark result
+    string device        = 8;
+}
+
+message PeerAnnounceResponse {
+    bool   accepted      = 1;
+    repeated PeerAnnounce known_peers = 2;
+}
+
+message DiscoverRequest {
+    string model_name = 1;
+}
+
+message DiscoverResponse {
+    repeated PeerAnnounce peers = 1;
 }
 
 // ─── Shutdown ───────────────────────────────────────────────────────────────
