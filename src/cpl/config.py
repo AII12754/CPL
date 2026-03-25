@@ -38,11 +38,22 @@ class StageConfig(BaseModel):
 class PipelineConfig(BaseModel):
     """Pipeline parallelism configuration."""
 
-    num_stages: int = 2
+    num_stages: int = 1
     stages: List[StageConfig] = Field(default_factory=list)
 
     def auto_partition(self, num_layers: int) -> None:
-        """Evenly partition *num_layers* across ``num_stages``."""
+        """Evenly partition *num_layers* across ``num_stages``.
+
+        Raises :class:`ValueError` if ``num_stages`` exceeds *num_layers*.
+        """
+        if self.num_stages < 1:
+            raise ValueError(f"num_stages must be ≥ 1, got {self.num_stages}")
+        if self.num_stages > num_layers:
+            raise ValueError(
+                f"num_stages ({self.num_stages}) exceeds model layer count "
+                f"({num_layers}). Each stage needs at least one layer."
+            )
+
         per_stage = num_layers // self.num_stages
         remainder = num_layers % self.num_stages
 
@@ -61,6 +72,50 @@ class PipelineConfig(BaseModel):
                 )
             )
             start = end
+
+    def validate_stages(self, num_layers: int) -> None:
+        """Validate that configured stages are consistent.
+
+        Checks: correct count, no gaps / overlaps, full layer coverage.
+        """
+        if not self.stages:
+            return  # will be auto-partitioned later
+
+        if len(self.stages) != self.num_stages:
+            raise ValueError(
+                f"num_stages={self.num_stages} but {len(self.stages)} stage(s) defined"
+            )
+
+        sorted_stages = sorted(self.stages, key=lambda s: s.stage_id)
+
+        # Check sequential IDs
+        for i, s in enumerate(sorted_stages):
+            if s.stage_id != i:
+                raise ValueError(
+                    f"Stage IDs must be sequential starting from 0. "
+                    f"Expected {i}, got {s.stage_id}"
+                )
+
+        # Check layer coverage: no gaps or overlaps
+        expected_start = 0
+        for s in sorted_stages:
+            if s.layer_start != expected_start:
+                raise ValueError(
+                    f"Stage {s.stage_id}: layer_start={s.layer_start} but "
+                    f"expected {expected_start} (gap or overlap detected)"
+                )
+            if s.layer_end <= s.layer_start:
+                raise ValueError(
+                    f"Stage {s.stage_id}: layer_end ({s.layer_end}) must be "
+                    f"> layer_start ({s.layer_start})"
+                )
+            expected_start = s.layer_end
+
+        if expected_start != num_layers:
+            raise ValueError(
+                f"Stages cover layers [0, {expected_start}) but model has "
+                f"{num_layers} layers"
+            )
 
 
 class GRPCConfig(BaseModel):
@@ -167,13 +222,20 @@ class CPLConfig(BaseModel):
     stage_id: int = 0
     log_level: str = "INFO"
 
+    standalone: bool = False  # set by CLI standalone command
+
     @model_validator(mode="after")
     def _validate_workers(self) -> "CPLConfig":
-        if self.role == "master" and self.pipeline.num_stages > 1 and not self.workers:
+        if (
+            self.role == "master"
+            and self.pipeline.num_stages > 1
+            and not self.workers
+            and not self.standalone
+        ):
             if not self.p2p.enabled:
                 raise ValueError(
                     "Master node must specify workers when num_stages > 1 "
-                    "(or enable P2P discovery)."
+                    "(or enable P2P discovery, or use standalone mode)."
                 )
         return self
 

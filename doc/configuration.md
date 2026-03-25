@@ -68,21 +68,31 @@ pipeline:
       layer_end: 14
       is_first: true
       is_last: false
-      device: "cpu"
     - stage_id: 1
       layer_start: 14
       layer_end: 28
       is_first: false
       is_last: true
-      device: "cpu"
 ```
 
 ### PipelineConfig
 
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
-| `num_stages` | int | `2` | 流水线阶段总数 |
+| `num_stages` | int | `1` | 流水线阶段总数（PP size），范围 1 – 模型层数 |
 | `stages` | List[StageConfig] | `[]` | 各阶段配置（为空时自动均分）|
+
+> **PP size 自由配置**：
+> - `num_stages = 1` — 单阶段（standalone）
+> - `num_stages = 2` — 双阶段（最常见）
+> - `num_stages = 4, 7, 14, 28` — 任意分段，只要每阶段至少 1 层
+> - 可通过 CLI `--pp-size N` 动态覆盖
+> - 省略 `stages` 时自动均分层数，也可手动指定每阶段的层范围
+>
+> **验证规则**：
+> - `stage_id` 必须从 0 开始连续编号
+> - 层范围不得有间隙或重叠
+> - 总层数必须覆盖模型所有层
 
 ### StageConfig
 
@@ -103,8 +113,19 @@ pipeline:
 若 `stages` 为空，调用 `PipelineConfig.auto_partition(num_layers)` 自动均分：
 
 ```python
+config.pipeline.num_stages = 4
 config.pipeline.auto_partition(num_layers=28)
-# Stage 0: [0, 14), Stage 1: [14, 28)
+# Stage 0: [0, 7), Stage 1: [7, 14), Stage 2: [14, 21), Stage 3: [21, 28)
+```
+
+或用 CLI 动态指定 PP size：
+
+```bash
+# 自动 4 阶段均分
+cpl standalone --config configs/qwen2_5_1_5b_standalone.yaml --pp-size 4 -i
+
+# 自动 7 阶段均分
+cpl standalone --config configs/qwen2_5_1_5b_standalone.yaml --pp-size 7 -i
 ```
 
 ---

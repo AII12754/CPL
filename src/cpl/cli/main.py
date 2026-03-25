@@ -37,7 +37,9 @@ def cli():
 @click.option("--enable-speculative", is_flag=True, default=None, help="Enable speculative decoding")
 @click.option("--quantize", type=click.Choice(["int8"]), default=None, help="Apply weight quantization")
 @click.option("--device", default=None, help="Override device (cpu, cuda, cuda:N, mps, auto)")
-def master(config: str, log_level: str | None, enable_speculative: bool | None, quantize: str | None, device: str | None):
+@click.option("--pp-size", default=None, type=int, help="Override pipeline parallelism size (num_stages)")
+def master(config: str, log_level: str | None, enable_speculative: bool | None,
+          quantize: str | None, device: str | None, pp_size: int | None):
     """Start the master node (local stage 0 + API server)."""
     from cpl.config import CPLConfig
     from cpl.utils.logging import setup_logging
@@ -53,6 +55,9 @@ def master(config: str, log_level: str | None, enable_speculative: bool | None, 
         cfg.model.quantization = quantize
     if device:
         cfg.model.device = device
+    if pp_size is not None:
+        cfg.pipeline.num_stages = pp_size
+        cfg.pipeline.stages = []  # force re-partition
     setup_logging(cfg.log_level)
 
     logger.info("CPL master starting (model=%s)", cfg.model.model_name_or_path)
@@ -140,36 +145,62 @@ def worker(config: str, stage_id: int, port: int | None, log_level: str | None, 
 @click.option("--log-level", default="INFO", help="Log level")
 @click.option("--quantize", type=click.Choice(["int8"]), default=None, help="Apply weight quantization")
 @click.option("--device", default=None, help="Override device (cpu, cuda, cuda:N, mps, auto)")
+@click.option("--pp-size", default=None, type=int, help="Override pipeline parallelism size (num_stages)")
 def standalone(config: str, prompt: str | None, interactive: bool, log_level: str,
-               quantize: str | None, device: str | None):
-    """Run all pipeline stages on a single host (no gRPC)."""
+               quantize: str | None, device: str | None, pp_size: int | None):
+    """Run all pipeline stages on a single host (no gRPC).
+
+    Supports PP size > 1 for single-host multi-stage execution.
+    All stages run in-process without gRPC overhead.
+    """
     from cpl.config import CPLConfig
     from cpl.utils.logging import setup_logging
 
     cfg = CPLConfig.from_yaml(config)
     cfg.role = "master"
     cfg.log_level = log_level
+    cfg.standalone = True
     if quantize:
         cfg.model.quantization = quantize
     if device:
         cfg.model.device = device
-    # Force single-stage for standalone
-    cfg.pipeline.num_stages = 1
-    cfg.pipeline.stages = []
+
+    # Set PP size: CLI override > config value
+    if pp_size is not None:
+        cfg.pipeline.num_stages = pp_size
+        cfg.pipeline.stages = []  # force re-partition
+
+    # Standalone mode: no remote workers
     cfg.workers = []
     cfg.stage_id = 0
     setup_logging(cfg.log_level)
 
-    logger.info("CPL standalone mode (model=%s)", cfg.model.model_name_or_path)
+    logger.info(
+        "CPL standalone mode (model=%s, pp_size=%d)",
+        cfg.model.model_name_or_path,
+        cfg.pipeline.num_stages,
+    )
 
-    from cpl.models.loader import load_and_split, load_tokenizer
+    from cpl.models.loader import load_tokenizer
 
     tokenizer = load_tokenizer(cfg)
-    stage = load_and_split(cfg)
 
     from cpl.pipeline.engine import PipelineEngine
 
-    engine = PipelineEngine(cfg, stage, tokenizer)
+    if cfg.pipeline.num_stages == 1:
+        # Single-stage: lightweight path
+        from cpl.models.loader import load_and_split
+        stage = load_and_split(cfg)
+        engine = PipelineEngine(cfg, stage, tokenizer)
+    else:
+        # Multi-stage: load all stages locally
+        from cpl.models.loader import load_all_stages
+        stages = load_all_stages(cfg)
+        engine = PipelineEngine(
+            cfg, stages[0], tokenizer,
+            extra_local_stages=stages[1:],
+        )
+
     engine.start()
 
     if interactive or prompt is None:
@@ -211,8 +242,9 @@ def _interactive_loop(engine):
 @click.option("--log-level", default=None, help="Log level")
 @click.option("--enable-speculative", is_flag=True, default=None, help="Enable speculative decoding")
 @click.option("--quantize", type=click.Choice(["int8"]), default=None, help="Apply weight quantization")
+@click.option("--pp-size", default=None, type=int, help="Override pipeline parallelism size (num_stages)")
 def serve(config: str, host: str | None, port: int | None, log_level: str | None,
-          enable_speculative: bool | None, quantize: str | None):
+          enable_speculative: bool | None, quantize: str | None, pp_size: int | None):
     """Start the full serving stack (master + API server)."""
     from cpl.config import CPLConfig
     from cpl.utils.logging import setup_logging
@@ -230,6 +262,9 @@ def serve(config: str, host: str | None, port: int | None, log_level: str | None
         cfg.speculative.enabled = enable_speculative
     if quantize:
         cfg.model.quantization = quantize
+    if pp_size is not None:
+        cfg.pipeline.num_stages = pp_size
+        cfg.pipeline.stages = []  # force re-partition
     setup_logging(cfg.log_level)
 
     # Same as master command

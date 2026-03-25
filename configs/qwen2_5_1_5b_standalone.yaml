@@ -1,5 +1,6 @@
 # Qwen2.5-1.5B-Instruct — single-host (standalone) configuration
 # All 28 layers run on one machine, no gRPC needed.
+# Override PP size with: cpl standalone --config ... --pp-size 4
 
 model:
   model_name_or_path: "Qwen/Qwen2.5-1.5B-Instruct"

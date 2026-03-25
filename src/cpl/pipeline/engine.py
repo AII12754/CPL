@@ -31,7 +31,14 @@ logger = logging.getLogger(__name__)
 
 
 class PipelineEngine:
-    """Coordinates multi-host pipeline-parallel text generation."""
+    """Coordinates multi-host pipeline-parallel text generation.
+
+    Supports two execution modes:
+
+    * **Distributed** — one local stage + remote gRPC workers.
+    * **Local multi-stage** — multiple local stages chained in-process
+      (for standalone / single-host PP testing without gRPC).
+    """
 
     def __init__(
         self,
@@ -39,11 +46,14 @@ class PipelineEngine:
         local_stage: PipelineStage,
         tokenizer: object,
         worker_clients: Optional[List] = None,
+        *,
+        extra_local_stages: Optional[List[PipelineStage]] = None,
     ) -> None:
         self.config = config
         self.local_stage = local_stage
         self.tokenizer = tokenizer
         self.worker_clients = worker_clients or []
+        self._extra_local_stages: List[PipelineStage] = extra_local_stages or []
         self._started = False
 
         # ── Optional sub-systems (initialised lazily in start()) ─────────
@@ -74,8 +84,11 @@ class PipelineEngine:
             logger.info("Prefix cache enabled (max=%d)", self.config.prefix_cache.max_entries)
 
         self._started = True
+        n_local = 1 + len(self._extra_local_stages)
         logger.info(
-            "Pipeline engine started with %d remote worker(s), local stage on %s",
+            "Pipeline engine started — %d local stage(s), %d remote worker(s), "
+            "local stage 0 on %s",
+            n_local,
             len(self.worker_clients),
             self.local_stage.target_device,
         )
@@ -95,6 +108,10 @@ class PipelineEngine:
     def shutdown(self) -> None:
         if self._draft_model is not None:
             self._draft_model.unload()
+        # Clear local stage caches
+        self.local_stage.reset_cache()
+        for local_stage in self._extra_local_stages:
+            local_stage.reset_cache()
         for client in self.worker_clients:
             try:
                 client.shutdown()
@@ -262,14 +279,22 @@ class PipelineEngine:
         hidden_states: Optional[torch.Tensor],
         is_prefill: bool,
     ) -> torch.Tensor:
-        """Run data through local stage, then each remote worker in order."""
-        # Local stage (stage 0)
+        """Run data through all local stages, then each remote worker in order."""
+        # Local stage 0
         output = self.local_stage.forward(
             request_id=request_id,
             input_ids=input_ids,
             hidden_states=hidden_states,
             is_prefill=is_prefill,
         )
+
+        # Additional local stages (standalone multi-stage mode)
+        for local_stage in self._extra_local_stages:
+            output = local_stage.forward(
+                request_id=request_id,
+                hidden_states=output,
+                is_prefill=is_prefill,
+            )
 
         # Remote stages
         for client in self.worker_clients:
@@ -283,6 +308,8 @@ class PipelineEngine:
 
     def reset_caches(self, request_id: str) -> None:
         self.local_stage.reset_cache(request_id)
+        for local_stage in self._extra_local_stages:
+            local_stage.reset_cache(request_id)
         for client in self.worker_clients:
             try:
                 client.reset_cache(request_id)

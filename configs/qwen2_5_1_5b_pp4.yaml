@@ -1,0 +1,75 @@
+# Qwen2.5-1.5B-Instruct — 4-stage pipeline-parallel configuration
+#
+# Demonstrates PP size = 4 with custom layer partitioning.
+# Can run in distributed mode (4 hosts) or standalone (single host).
+#
+# Usage:
+#   # Standalone (all 4 stages local, no gRPC):
+#   cpl standalone --config configs/qwen2_5_1_5b_pp4.yaml -i
+#
+#   # Or override PP size on the fly:
+#   cpl standalone --config configs/qwen2_5_1_5b_standalone.yaml --pp-size 4 -i
+#
+#   # Distributed (4 hosts):
+#   cpl worker --config configs/qwen2_5_1_5b_pp4.yaml --stage-id 3
+#   cpl worker --config configs/qwen2_5_1_5b_pp4.yaml --stage-id 2
+#   cpl worker --config configs/qwen2_5_1_5b_pp4.yaml --stage-id 1
+#   cpl master --config configs/qwen2_5_1_5b_pp4.yaml
+
+model:
+  model_name_or_path: "Qwen/Qwen2.5-1.5B-Instruct"
+  dtype: "float32"
+  max_seq_length: 4096
+  trust_remote_code: true
+
+pipeline:
+  num_stages: 4
+  stages:
+    - stage_id: 0
+      layer_start: 0
+      layer_end: 7
+      is_first: true
+      is_last: false
+    - stage_id: 1
+      layer_start: 7
+      layer_end: 14
+      is_first: false
+      is_last: false
+    - stage_id: 2
+      layer_start: 14
+      layer_end: 21
+      is_first: false
+      is_last: false
+    - stage_id: 3
+      layer_start: 21
+      layer_end: 28
+      is_first: false
+      is_last: true
+
+grpc:
+  host: "0.0.0.0"
+  port: 50051
+  max_message_size: 268435456
+  timeout_seconds: 300
+
+serving:
+  host: "0.0.0.0"
+  port: 8080
+  max_concurrent_requests: 32
+  request_timeout: 300
+
+generation:
+  max_new_tokens: 512
+  temperature: 0.7
+  top_p: 0.9
+  top_k: 50
+  do_sample: true
+
+# For distributed mode, specify 3 workers (master runs stage 0)
+workers:
+  - address: "WORKER_HOST_1:50051"
+    stage_id: 1
+  - address: "WORKER_HOST_2:50051"
+    stage_id: 2
+  - address: "WORKER_HOST_3:50051"
+    stage_id: 3

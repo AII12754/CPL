@@ -148,6 +148,13 @@ class AutoTuner:
             raise ValueError("No latency data — call profile_layers() first")
 
         n = len(latencies)
+        if num_stages < 1:
+            raise ValueError(f"num_stages must be ≥ 1, got {num_stages}")
+        if num_stages > n:
+            raise ValueError(
+                f"num_stages ({num_stages}) exceeds layer count ({n}). "
+                "Each stage needs at least one layer."
+            )
         total = sum(latencies)
         target = total / num_stages
 

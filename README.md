@@ -1,14 +1,16 @@
-# CPL — CPU Pipeline-parallel LLM Inference Framework
+# CPL — CPU/GPU Pipeline-parallel LLM Inference Framework
 
-面向多CPU主机的分布式大模型流水线并行推理框架。
+面向异构硬件的分布式大模型流水线并行推理框架。
 
-基于 PyTorch 构建，支持将大语言模型按层拆分到多台主机上进行流水线并行推理，通过 gRPC 实现跨互联网的高效张量传输。
+基于 PyTorch 构建，支持将大语言模型按层拆分到多台主机上进行流水线并行推理，通过 gRPC 实现跨互联网的高效张量传输。支持 CPU、NVIDIA GPU (CUDA)、Apple Silicon (MPS) 等异构硬件，可自由配置 PP（Pipeline Parallelism）大小。
 
 ## 特性
 
 ### 核心能力
 
 - **流水线并行**：将 Transformer 层均匀分配到多台主机，每台主机仅加载所属层的参数
+- **自由配置 PP size**：支持任意流水线阶段数（1 ~ 模型层数），可通过 YAML 或 CLI `--pp-size N` 动态指定
+- **异构硬件支持**：CPU、CUDA GPU（多卡）、Apple MPS 混合部署，每个 stage 可分配到不同设备
 - **跨互联网部署**：基于 gRPC 通信，支持 TLS 加密，适用于跨公网主机部署
 - **OpenAI 兼容 API**：提供 `/v1/chat/completions` 和 `/v1/completions` 接口，支持 SSE 流式输出
 - **模型支持**：内置 Qwen2.5-1.5B-Instruct、Qwen3-0.6B 适配器，可扩展至 LLaMA/Mistral 等架构
@@ -99,6 +101,15 @@ cpl standalone --config configs/qwen2_5_1_5b_standalone.yaml \
 
 # 启用 INT8 量化以节省内存
 cpl standalone --config configs/qwen2_5_1_5b_standalone.yaml -i --quantize int8
+
+# GPU 推理（自动选择最佳设备）
+cpl standalone --config configs/qwen2_5_1_5b_standalone.yaml -i --device auto
+
+# 指定 CUDA GPU
+cpl standalone --config configs/qwen2_5_1_5b_standalone.yaml -i --device cuda:0
+
+# 单机多阶段流水线（PP size = 4，无需 gRPC）
+cpl standalone --config configs/qwen2_5_1_5b_standalone.yaml -i --pp-size 4
 ```
 
 ### 多主机部署（2 台主机）
@@ -163,14 +174,44 @@ curl -X POST http://localhost:8080/v1/chat/completions \
 bash scripts/deploy.sh worker-host.example.com 1 50051 configs/qwen2_5_1_5b.yaml
 ```
 
+### GPU / 异构硬件部署
+
+```bash
+# 单机 GPU 推理
+cpl standalone --config configs/qwen2_5_1_5b_standalone.yaml --device cuda -i
+
+# 多 GPU 分片（每个 stage 放不同 GPU）
+cpl standalone --config configs/qwen2_5_1_5b_gpu.yaml -i
+
+# 异构多机：Master on GPU, Worker on CPU
+cpl worker --config configs/qwen2_5_1_5b.yaml --stage-id 1 --device cpu
+cpl master --config configs/qwen2_5_1_5b.yaml --device cuda:0
+```
+
+### 自由配置 PP Size
+
+```bash
+# 4 阶段流水线（自动均分层）
+cpl standalone --config configs/qwen2_5_1_5b_standalone.yaml --pp-size 4 -i
+
+# 使用预定义的 4 阶段配置
+cpl standalone --config configs/qwen2_5_1_5b_pp4.yaml -i
+
+# 7 阶段流水线
+cpl standalone --config configs/qwen2_5_1_5b_standalone.yaml --pp-size 7 -i
+
+# 分布式 4 阶段
+cpl master --config configs/qwen2_5_1_5b.yaml --pp-size 4
+```
+
 ### 自动性能调优
 
 ```bash
 # 自动寻找最优线程数和层分配方案
 cpl tune --config configs/qwen2_5_1_5b.yaml --num-stages 2
 
-# 保存优化后的配置
-cpl tune --config configs/qwen2_5_1_5b.yaml --num-stages 2 \
+# 4 阶段调优并保存
+cpl tune --config configs/qwen2_5_1_5b.yaml --num-stages 4 \
     --save-config configs/qwen2_5_1_5b_tuned.yaml
 ```
 
@@ -185,8 +226,9 @@ Master 启动后自动在 `http://localhost:8081` 提供 Web 监控面板，展�
 | `model.model_name_or_path` | HuggingFace 模型名或本地路径 |
 | `model.dtype` | 数据类型：`float32`, `float16`, `bfloat16` |
 | `model.quantization` | 权重量化：`"int8"` 或 `null` |
-| `pipeline.num_stages` | 流水线阶段数（= 主机数量） |
-| `pipeline.stages` | 每个阶段的层范围（可自动分配） |
+| `model.device` | 推理设备：`"cpu"`, `"cuda"`, `"cuda:N"`, `"mps"`, `"auto"` |
+| `pipeline.num_stages` | 流水线阶段数（PP size），1 ~ 模型层数，CLI `--pp-size` 可覆盖 |
+| `pipeline.stages` | 每个阶段的层范围和设备（可自动分配） |
 | `grpc.tls_cert_path` | TLS 证书路径（跨公网部署必须配置） |
 | `serving.max_concurrent_requests` | 最大并发请求数 |
 | `serving.monitor_port` | Web 监控仪表盘端口（默认 8081） |
@@ -253,8 +295,10 @@ CPL/
 ├── proto/
 │   └── pipeline.proto          # gRPC 服务定义
 ├── configs/                    # 模型配置文件
-│   ├── qwen2_5_1_5b.yaml
-│   ├── qwen2_5_1_5b_standalone.yaml
+│   ├── qwen2_5_1_5b.yaml              # 双机 CPU 配置
+│   ├── qwen2_5_1_5b_standalone.yaml   # 单机配置
+│   ├── qwen2_5_1_5b_gpu.yaml          # GPU 异构配置
+│   ├── qwen2_5_1_5b_pp4.yaml          # 4 阶段流水线配置
 │   └── qwen3_0_6b.yaml
 ├── scripts/
 │   ├── generate_proto.sh       # Protobuf 代码生成
@@ -276,6 +320,10 @@ CPL/
     │   ├── batching.py         # 连续批处理调度器
     │   ├── thinking.py         # 思维链检测与可视化
     │   └── tuner.py            # 自动性能调优器
+    ├── utils/
+    │   ├── device.py           # 硬件抽象层（设备检测/迁移）
+    │   ├── metrics.py          # 性能指标收集
+    │   └── logging.py          # 结构化日志
     ├── communication/
     │   ├── grpc_server.py      # gRPC 服务端（7 个 RPC）
     │   ├── grpc_client.py      # gRPC 客户端
@@ -285,9 +333,6 @@ CPL/
     ├── serving/
     │   ├── api_server.py       # FastAPI OpenAI 兼容 API
     │   └── dashboard.py        # Web 监控仪表盘
-    ├── utils/
-    │   ├── metrics.py          # 性能指标收集
-    │   └── logging.py          # 结构化日志
     └── cli/
         └── main.py             # CLI 入口 (master/worker/standalone/serve/tune)
 ```
@@ -302,7 +347,7 @@ CPL/
 
 | 组件 | 技术 |
 |------|------|
-| 深度学习框架 | PyTorch ≥ 2.1 (CPU) |
+| 深度学习框架 | PyTorch ≥ 2.1 (CPU / CUDA / MPS) |
 | 模型加载 | HuggingFace Transformers ≥ 4.37 |
 | 跨主机通信 | gRPC + Protocol Buffers |
 | REST API | FastAPI + Uvicorn |

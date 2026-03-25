@@ -101,6 +101,7 @@ make proto
 | `configs/qwen2_5_1_5b.yaml` | Qwen2.5-1.5B 双机配置（CPU）|
 | `configs/qwen2_5_1_5b_standalone.yaml` | Qwen2.5-1.5B 单机配置（CPU）|
 | `configs/qwen2_5_1_5b_gpu.yaml` | Qwen2.5-1.5B GPU 异构配置 |
+| `configs/qwen2_5_1_5b_pp4.yaml` | Qwen2.5-1.5B 4 阶段流水线配置 |
 | `configs/qwen3_0_6b.yaml` | Qwen3-0.6B 配置 |
 
 ### 配置示例（双机部署）
@@ -153,7 +154,7 @@ stage_id: 0
 启动 Master 节点（Stage 0 + API Server）。
 
 ```bash
-cpl master --config <yaml> [--log-level DEBUG] [--enable-speculative] [--quantize int8] [--device cuda]
+cpl master --config <yaml> [--log-level DEBUG] [--enable-speculative] [--quantize int8] [--device cuda] [--pp-size 4]
 ```
 
 | 参数 | 说明 |
@@ -163,6 +164,7 @@ cpl master --config <yaml> [--log-level DEBUG] [--enable-speculative] [--quantiz
 | `--enable-speculative` | 启用推测解码 |
 | `--quantize int8` | 启用 INT8 权重量化 |
 | `--device` | 设备覆盖：`cpu`, `cuda`, `cuda:N`, `mps`, `auto` |
+| `--pp-size` | 覆盖流水线并行阶段数，自动重新分区 |
 
 ### `cpl worker`
 
@@ -182,10 +184,10 @@ cpl worker --config <yaml> --stage-id <n> [--port 50051] [--log-level INFO] [--d
 
 ### `cpl standalone`
 
-单机模式运行。
+单机模式运行，支持任意 PP size。
 
 ```bash
-cpl standalone --config <yaml> [-i] [-p "prompt"] [--quantize int8] [--device auto]
+cpl standalone --config <yaml> [-i] [-p "prompt"] [--quantize int8] [--device auto] [--pp-size 4]
 ```
 
 | 参数 | 说明 |
@@ -195,6 +197,7 @@ cpl standalone --config <yaml> [-i] [-p "prompt"] [--quantize int8] [--device au
 | `--interactive, -i` | 交互式 REPL 模式 |
 | `--quantize int8` | 启用 INT8 权重量化 |
 | `--device` | 设备覆盖：`cpu`, `cuda`, `cuda:N`, `mps`, `auto` |
+| `--pp-size` | 流水线阶段数，支持多阶段本地执行（无需 gRPC）|
 
 ### `cpl serve`
 
